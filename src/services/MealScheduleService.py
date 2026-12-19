@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 
 from src.clients.ApiGatewayClient import ApiGatewayClient
 
-
 logger = logging.getLogger(__name__)
 _SEOUL = ZoneInfo("Asia/Seoul")
 _NO_MEAL = "급식이 없습니다."
@@ -164,8 +163,11 @@ class MealScheduleService:
             self._weeks[monday] = entry
             self._primary = None
             self._weeks.move_to_end(monday)
-            while len(self._weeks) > _MAX_WEEKS:
-                self._weeks.popitem(last=False)
+            if len(self._weeks) > _MAX_WEEKS:
+                # Date lookups must leave both weeks ready for Sunday's 18:30 switch.
+                pinned = self._primary_weeks()
+                oldest = next(week for week in self._weeks if week not in pinned)
+                del self._weeks[oldest]
             self._failed_until.pop(monday, None)
             self._schedule_persist()
             return entry
@@ -183,12 +185,15 @@ class MealScheduleService:
         # One user's timeout/cancellation must not cancel the shared refresh.
         return await asyncio.wait_for(asyncio.shield(task), _WAIT_TIMEOUT)
 
-    async def warm(self) -> None:
+    def _primary_weeks(self) -> tuple[str, str]:
         current = self._now().astimezone(_SEOUL)
-        weeks = [
+        return (
             self._week_start(current),
             self._week_start(current + timedelta(days=7)),
-        ]
+        )
+
+    async def warm(self) -> None:
+        weeks = self._primary_weeks()
         now = time.monotonic()
         await asyncio.gather(
             *(

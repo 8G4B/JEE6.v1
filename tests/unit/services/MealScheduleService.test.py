@@ -7,8 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from src.services.MealScheduleService import MealScheduleService
-
+from src.services.MealScheduleService import MealScheduleService, _MAX_WEEKS
 
 SEOUL = ZoneInfo("Asia/Seoul")
 
@@ -50,6 +49,23 @@ async def test_warm_cache_serves_all_meals_without_network(schedule):
         assert result["meal_code"] == code
         assert result["date"] == "20261029"
     assert (await service.get_meal("dinner", "tomorrow"))["date"] == "20261030"
+    api.get_meal_week.assert_not_awaited()
+
+
+async def test_dated_lookups_keep_both_weeks_warm_for_sunday_rollover(schedule):
+    service, api, clock = schedule
+    clock[0] = datetime(2026, 11, 1, 18, 29, 59, tzinfo=SEOUL)
+    await service.warm()
+
+    for weeks_back in range(1, _MAX_WEEKS + 1):
+        date = (clock[0] - timedelta(weeks=weeks_back)).strftime("%Y%m%d")
+        assert (await service.get_meal(date=date))["date"] == date
+    assert len(service._weeks) == _MAX_WEEKS
+    api.get_meal_week.reset_mock()
+
+    assert (await service.get_meal())["date"] == "20261101"
+    clock[0] += timedelta(seconds=1)
+    assert (await service.get_meal())["date"] == "20261102"
     api.get_meal_week.assert_not_awaited()
 
 

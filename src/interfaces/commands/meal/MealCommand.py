@@ -7,6 +7,7 @@ import asyncio
 import time
 import aiohttp
 import discord
+from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Optional
@@ -26,13 +27,26 @@ _DATE_FLAG_RE = re.compile(r"(?:^|\s)(?:--date|-d)(?:[=\s]+(\S+))?")
 # 급식 사진 원본은 18MB대로 커서 Discord 임베드 프록시/업로드 한도에 걸린다.
 # 받아서 작게 리사이즈한 뒤 첨부로 올린다. URL 기준으로 결과(JPEG bytes)를 캐시.
 _IMG_MAX_SIDE = 1280
+_IMG_MAX_BYTES = 32 * 1024 * 1024
 _IMG_CACHE: dict[str, bytes] = {}
 _IMG_CACHE_MAX = 64
-_IMG_TIMEOUT = aiohttp.ClientTimeout(total=15)
+_IMG_TIMEOUT = aiohttp.ClientTimeout(total=60, sock_connect=5, sock_read=15)
+_IMG_RETRY_DELAYS = (60, 300, 1800)
+_PHOTO_URL_TTL = 300
+_UPLOAD_TTL = 12 * 3600
 # 급식 사진 서버는 비브라우저 User-Agent(aiohttp 기본값 등)를 400으로 차단한다.
 _IMG_HEADERS = {"User-Agent": "Mozilla/5.0"}
 _MEAL_REFRESH_INTERVAL = 15
 _MAX_IMAGE_TASKS = 8
+
+
+@dataclass(frozen=True)
+class _UploadedPhoto:
+    source: str
+    url: str
+    message_id: int
+    channel_id: int
+    expires_at: float
 
 
 class MealCommands(BaseCommand):
@@ -43,11 +57,13 @@ class MealCommands(BaseCommand):
             self.api, cache_path=os.getenv("MEAL_CACHE_PATH")
         )
         self._refresh_task: Optional[asyncio.Task] = None
+        self._prefetch_task: Optional[asyncio.Task] = None
         self._image_tasks: set[asyncio.Task] = set()
         self._image_downloads: dict[str, asyncio.Task] = {}
+        self._image_failures: dict[str, tuple[float, int]] = {}
         self._image_lookups: dict[tuple[str, str], asyncio.Task] = {}
         self._image_urls: dict[tuple[str, str], tuple[float, Optional[str]]] = {}
-        self._uploaded_images: dict[tuple[str, str], tuple[float, str]] = {}
+        self._uploaded_images: dict[tuple[str, str], _UploadedPhoto] = {}
         self._image_slots = asyncio.Semaphore(2)
 
     async def cog_load(self) -> None:
@@ -63,6 +79,7 @@ class MealCommands(BaseCommand):
             task
             for task in [
                 self._refresh_task,
+                self._prefetch_task,
                 *self._image_tasks,
                 *self._image_downloads.values(),
                 *self._image_lookups.values(),
@@ -85,6 +102,11 @@ class MealCommands(BaseCommand):
 
     async def _maintain_primary_meal(self) -> None:
         while True:
+            # Never let a slow photo download delay the next menu refresh.
+            if self._prefetch_task is None or self._prefetch_task.done():
+                self._prefetch_task = asyncio.create_task(
+                    self._prefetch_primary_photo(), name="meal-photo-prefetch"
+                )
             await asyncio.sleep(_MEAL_REFRESH_INTERVAL)
             try:
                 await self.meal_service.warm()
@@ -92,6 +114,19 @@ class MealCommands(BaseCommand):
                 raise
             except Exception:
                 logger.warning("기본 급식 응답 캐시 갱신 실패", exc_info=True)
+
+    async def _prefetch_primary_photo(self) -> None:
+        try:
+            data = await self.meal_service.get_meal()
+            if not data.get("date"):
+                return
+            url = await self._get_image_url(
+                data["date"], data["meal_code"], prefetch=True
+            )
+            if url and not self._cached_uploaded_image(data):
+                await self._get_resized_image(url)
+        except Exception:
+            logger.debug("급식 사진 미리 받기 실패", exc_info=True)
 
     def _attach_meal_image_in_background(self, msg, embed, data: dict) -> None:
         # Keep a burst of photo edits from exhausting Discord's global rate limit.
@@ -106,12 +141,42 @@ class MealCommands(BaseCommand):
 
     def _cached_uploaded_image(self, data: dict) -> Optional[str]:
         key = (data.get("date"), data.get("meal_code"))
-        cached = self._uploaded_images.get(key)
-        if cached is not None:
-            if time.monotonic() < cached[0]:
-                return cached[1]
+        photo = self._uploaded_images.get(key)
+        if photo is None:
+            return None
+        now = time.monotonic()
+        if now >= photo.expires_at:
             self._uploaded_images.pop(key, None)
-        return None
+            return None
+        # Only use an upload while the school still lists the same photo.
+        source = self._image_urls.get(key)
+        if source is None or source[1] != photo.source:
+            return None
+        if now >= source[0] + _PHOTO_URL_TTL:
+            return None
+        return photo.url
+
+    def _forget_uploads(self, *, message_ids=(), channel_id=None) -> None:
+        for key, photo in list(self._uploaded_images.items()):
+            if photo.message_id in message_ids or photo.channel_id == channel_id:
+                del self._uploaded_images[key]
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload) -> None:
+        self._forget_uploads(message_ids={payload.message_id})
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload) -> None:
+        self._forget_uploads(message_ids=payload.message_ids)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel) -> None:
+        self._forget_uploads(channel_id=channel.id)
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        # A new gateway session may have missed attachment deletions.
+        self._uploaded_images.clear()
 
     def _parse_date_option(self, options: str) -> Optional[str]:
         """명령 옵션에서 날짜를 뽑아 YYYYMMDD로 반환. 날짜 미지정이면 None, 잘못되면 ValueError."""
@@ -200,6 +265,13 @@ class MealCommands(BaseCommand):
             if not image_url:
                 return
 
+            # A source URL refresh may have revalidated a previous upload.
+            uploaded = self._cached_uploaded_image(data)
+            if uploaded:
+                embed.set_image(url=uploaded)
+                await msg.edit(embed=embed)
+                return
+
             jpeg = await self._get_resized_image(image_url)
             if not jpeg:
                 return
@@ -214,20 +286,31 @@ class MealCommands(BaseCommand):
                     and len(self._uploaded_images) >= _IMG_CACHE_MAX
                 ):
                     self._uploaded_images.pop(next(iter(self._uploaded_images)))
-                # Reuse Discord's uploaded URL for subsequent replies. Keep its
-                # lifetime short so signed URLs and newly posted photos refresh.
-                self._uploaded_images[key] = (
-                    time.monotonic() + 300,
-                    edited.attachments[0].url,
+                # Discord refreshes attachment signatures for embed URLs
+                # supplied without query parameters.
+                url = edited.attachments[0].url.partition("?")[0]
+                self._uploaded_images[key] = _UploadedPhoto(
+                    source=image_url,
+                    url=url,
+                    message_id=msg.id,
+                    channel_id=msg.channel.id,
+                    expires_at=time.monotonic() + _UPLOAD_TTL,
                 )
         except Exception as e:
             logger.warning(f"급식 사진 첨부 실패: {e}")
 
-    async def _get_image_url(self, date: str, meal_code: str) -> Optional[str]:
+    async def _get_image_url(
+        self, date: str, meal_code: str, *, prefetch: bool = False
+    ) -> Optional[str]:
         key = (date, meal_code)
         cached = self._image_urls.get(key)
-        if cached is not None and time.monotonic() < cached[0]:
-            return cached[1]
+        if cached is not None:
+            checked_at, url = cached
+            # The gateway caches the board for five minutes. Only an actual
+            # request should recheck a missing photo more frequently.
+            ttl = _PHOTO_URL_TTL if url or prefetch else 30
+            if time.monotonic() < checked_at + ttl:
+                return url
         task = self._image_lookups.get(key)
         if task is None:
             task = asyncio.create_task(self._load_image_url(key))
@@ -241,11 +324,7 @@ class MealCommands(BaseCommand):
             image_url = result.get("image_url")
             if key not in self._image_urls and len(self._image_urls) >= _IMG_CACHE_MAX:
                 self._image_urls.pop(next(iter(self._image_urls)))
-            # Newly posted photos should become visible without waiting hours.
-            self._image_urls[key] = (
-                time.monotonic() + (300 if image_url else 30),
-                image_url,
-            )
+            self._image_urls[key] = (time.monotonic(), image_url)
             return image_url
         finally:
             self._image_lookups.pop(key, None)
@@ -254,6 +333,9 @@ class MealCommands(BaseCommand):
         cached = _IMG_CACHE.get(image_url)
         if cached is not None:
             return cached
+        failure = self._image_failures.get(image_url)
+        if failure and time.monotonic() < failure[0]:
+            return None
 
         task = self._image_downloads.get(image_url)
         if task is None:
@@ -272,7 +354,12 @@ class MealCommands(BaseCommand):
                     if resp.status != 200:
                         logger.warning(f"급식 사진 다운로드 실패: HTTP {resp.status}")
                         return None
-                    raw = await resp.read()
+                    raw = bytearray()
+                    async for chunk in resp.content.iter_chunked(256 * 1024):
+                        if len(raw) + len(chunk) > _IMG_MAX_BYTES:
+                            logger.warning("급식 사진 원본 크기 초과")
+                            return None
+                        raw.extend(chunk)
 
                 jpeg = await asyncio.to_thread(self._resize_to_jpeg, raw)
                 if jpeg:
@@ -282,9 +369,19 @@ class MealCommands(BaseCommand):
                 return jpeg
         finally:
             self._image_downloads.pop(image_url, None)
+            # Avoid downloading a broken multi-megabyte file every refresh.
+            _, failures = self._image_failures.pop(image_url, (0, 0))
+            if image_url not in _IMG_CACHE:
+                if len(self._image_failures) >= _IMG_CACHE_MAX:
+                    self._image_failures.pop(next(iter(self._image_failures)))
+                delay = _IMG_RETRY_DELAYS[min(failures, len(_IMG_RETRY_DELAYS) - 1)]
+                self._image_failures[image_url] = (
+                    time.monotonic() + delay,
+                    failures + 1,
+                )
 
     @staticmethod
-    def _resize_to_jpeg(raw: bytes) -> Optional[bytes]:
+    def _resize_to_jpeg(raw: bytes | bytearray) -> Optional[bytes]:
         try:
             with Image.open(io.BytesIO(raw)) as img:
                 # Ask JPEG decoders to shrink before materializing full RGB pixels.

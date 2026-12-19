@@ -1,6 +1,8 @@
 import logging
 import discord
 from discord.ext import commands
+from src.domain.models.LangFeedback import LangFeedback
+from src.infrastructure.database.async_utils import offload_db
 from src.interfaces.commands.Base import BaseCommand
 from src.services.LangService import LangService
 from src.infrastructure.database.session import get_db_session
@@ -15,6 +17,12 @@ from src.utils.embeds.GamblingEmbed import GamblingEmbed
 logger = logging.getLogger(__name__)
 
 WRONG_EMOJI = "\u274C"  # ❌
+
+
+@offload_db
+def _save_feedback(**fields: int | str | None) -> None:
+    with get_db_session() as db:
+        db.add(LangFeedback(parsed_action="signal", **fields))
 
 
 class LangCommand(BaseCommand):
@@ -301,7 +309,7 @@ class LangCommand(BaseCommand):
 
         if message.content.startswith(BaseConfig.PREFIX):
             if message.channel.id in self._enabled_channels:
-                self._record_signal(
+                await self._record_signal(
                     message, "cmd_fallback",
                     message.content[:100],
                 )
@@ -330,10 +338,9 @@ class LangCommand(BaseCommand):
             self._last_ignored.setdefault(message.channel.id, {})[message.author.id] = message.created_at
             return
 
-        last = self._last_ignored.get(message.channel.id, {}).get(message.author.id)
+        last = self._last_ignored.get(message.channel.id, {}).pop(message.author.id, None)
         if last and (message.created_at - last).total_seconds() < 15:
-            self._record_signal(message, "ignored_then_retry", content[:100])
-        self._last_ignored.get(message.channel.id, {}).pop(message.author.id, None)
+            await self._record_signal(message, "ignored_then_retry", content[:100])
 
         response = self._build_response(result)
         if not response:
@@ -374,39 +381,29 @@ class LangCommand(BaseCommand):
 
         user_message = self._reply_map.pop(message.id)
         try:
-            from src.domain.models.LangFeedback import LangFeedback
-            feedback = LangFeedback(
+            await _save_feedback(
                 guild_id=message.guild.id if message.guild else 0,
                 channel_id=message.channel.id,
                 user_id=user.id,
                 user_message=user_message[:2000],
-                parsed_action="signal",
                 signal="wrong_response",
-                signal_detail=f"사용자가 ❌ 리액션으로 오답 신고",
+                signal_detail="사용자가 ❌ 리액션으로 오답 신고",
                 label="wrong",
             )
-            with get_db_session() as db:
-                db.add(feedback)
             logger.info(f"LLM 오답 피드백: {user_message[:30]}...")
         except Exception as e:
             logger.warning(f"오답 피드백 저장 실패: {e}")
 
-    def _record_signal(self, message, signal: str, detail: str = None):
+    async def _record_signal(self, message, signal: str, detail: str = None):
         """암묵적 피드백 신호를 DB에 기록"""
         try:
-            from src.infrastructure.database.session import get_db_session
-            from src.domain.models.LangFeedback import LangFeedback
-
-            feedback = LangFeedback(
+            await _save_feedback(
                 guild_id=message.guild.id,
                 channel_id=message.channel.id,
                 user_id=message.author.id,
                 user_message=message.content[:2000],
-                parsed_action="signal",
                 signal=signal,
                 signal_detail=detail,
             )
-            with get_db_session() as db:
-                db.add(feedback)
         except Exception as e:
             logger.warning(f"피드백 신호 저장 실패: {e}")
