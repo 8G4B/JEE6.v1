@@ -6,7 +6,7 @@ from src.infrastructure.database.async_utils import offload_db
 from src.interfaces.commands.Base import BaseCommand
 from src.services.LangService import LangService
 from src.infrastructure.database.session import get_db_session
-from src.config.settings.Base import BaseConfig
+from src.config.settings.base import BaseConfig
 from src.utils.embeds.MealEmbed import MealEmbed
 from src.utils.embeds.WaterEmbed import WaterEmbed
 from src.utils.embeds.TimeEmbed import TimeEmbed

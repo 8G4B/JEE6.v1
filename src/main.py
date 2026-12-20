@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from src.infrastructure.di.Container import Container
 from src.infrastructure.discord.bot import Bot
 from src.infrastructure.discord.rest import start_discord
-from src.config.settings.Base import BaseConfig
+from src.config.settings.base import BaseConfig
 from src.infrastructure.database.connection import init_db, test_connection
 from src.infrastructure.database.session import create_tables
 from src.infrastructure.metrics import start_metrics_server

@@ -1,5 +1,5 @@
 import logging
-from src.config.settings.Base import BaseConfig
+from src.config.settings.base import BaseConfig
 
 
 def setup_logger():

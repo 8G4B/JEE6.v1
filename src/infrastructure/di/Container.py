@@ -16,7 +16,7 @@ from src.domain.models.UserBalance import UserBalance
 from src.domain.models.PeriodicClean import PeriodicClean
 from src.domain.models.ChannelSlowMode import ChannelSlowMode
 from src.domain.models.UserLink import UserLink
-from src.config.settings.Base import BaseConfig
+from src.config.settings.base import BaseConfig
 from src.interfaces.commands.channel import ChannelCommands
 from src.interfaces.commands.information.TimeCommand import TimeCommands
 from src.interfaces.commands.information.InformationCommand import InformationCommands

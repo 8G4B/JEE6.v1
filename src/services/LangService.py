@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, HumanMessage
-from src.config.settings.Base import BaseConfig
+from src.config.settings.base import BaseConfig
 from src.clients.ApiGatewayClient import ApiGatewayClient
 from src.services.NaturalLanguageRouter import route_fast
 

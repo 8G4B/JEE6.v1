@@ -5,7 +5,7 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 
-from src.config.settings.Base import BaseConfig
+from src.config.settings.base import BaseConfig
 from src.interfaces.commands.Base import BaseCommand
 
 
