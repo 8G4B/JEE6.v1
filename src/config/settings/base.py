@@ -19,7 +19,7 @@ class BaseConfig:
     )
 
     RIOT_API_KEY = os.getenv("RIOT_API_KEY")
-    VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://localhost:8000/v1")
+    VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://127.0.0.1:10000/v1")
     VLLM_MODEL = os.getenv("VLLM_MODEL", "Qwen/Qwen2.5-7B-Instruct-AWQ")
 
     SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")

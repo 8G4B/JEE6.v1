@@ -17,9 +17,19 @@ from src.utils.embeds.MealEmbed import MealEmbed
 from src.clients.ApiGatewayClient import ApiGatewayClient
 from src.clients.HttpClient import get_http_session
 from src.services.MealScheduleService import MealScheduleService
-from src.infrastructure.metrics import MEAL_REPLY_DURATION
+from src.infrastructure.metrics import MEAL_REPLY_DURATION, MEAL_REPLY_E2E
 
 logger = logging.getLogger(__name__)
+
+
+def _observe_reply_e2e(ctx, reply) -> None:
+    # Both IDs are stamped by Discord, so this covers gateway delivery and the
+    # REST round trip that the handler timer cannot see. A metric must never
+    # turn a sent reply into an error, so anything unexpected is skipped.
+    asked = getattr(getattr(ctx, "message", None), "created_at", None)
+    sent = getattr(reply, "created_at", None)
+    if isinstance(asked, datetime) and isinstance(sent, datetime):
+        MEAL_REPLY_E2E.observe(max(0.0, (sent - asked).total_seconds()))
 
 # -d / --date 플래그와 그 값(0610, 06-10, 2026-06-10 등)을 잡아낸다.
 _DATE_FLAG_RE = re.compile(r"(?:^|\s)(?:--date|-d)(?:[=\s]+(\S+))?")
@@ -249,6 +259,7 @@ class MealCommands(BaseCommand):
             # 급식을 먼저 보여주고, 사진은 기다리지 않는다.
             msg = await ctx.reply(embed=embed)
             MEAL_REPLY_DURATION.observe(time.perf_counter() - started_at)
+            _observe_reply_e2e(ctx, msg)
             if not uploaded_image:
                 self._attach_meal_image_in_background(msg, embed, data)
         except Exception as e:

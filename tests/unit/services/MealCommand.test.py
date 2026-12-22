@@ -359,3 +359,31 @@ def test_resize_preserves_aspect_ratio_and_produces_a_small_jpeg():
     with Image.open(io.BytesIO(jpeg)) as image:
         assert image.format == "JPEG"
         assert image.size == (1280, 640)
+
+
+def test_reply_e2e_uses_discord_timestamps_and_ignores_missing_ones():
+    from datetime import timedelta, timezone
+    from types import SimpleNamespace
+
+    from src.infrastructure.metrics import MEAL_REPLY_E2E
+    from src.interfaces.commands.meal.MealCommand import _observe_reply_e2e
+
+    def total():
+        return MEAL_REPLY_E2E.collect()[0].samples
+
+    def sample(name):
+        return next(s.value for s in total() if s.name == name)
+
+    asked = datetime(2026, 12, 22, 12, 0, 0, tzinfo=timezone.utc)
+    ctx = SimpleNamespace(message=SimpleNamespace(created_at=asked))
+    reply = SimpleNamespace(created_at=asked + timedelta(milliseconds=240))
+    count, summed = sample("jee6_bot_meal_reply_e2e_seconds_count"), sample(
+        "jee6_bot_meal_reply_e2e_seconds_sum"
+    )
+
+    _observe_reply_e2e(ctx, reply)
+    _observe_reply_e2e(SimpleNamespace(), reply)
+    _observe_reply_e2e(ctx, MagicMock())
+
+    assert sample("jee6_bot_meal_reply_e2e_seconds_count") == count + 1
+    assert sample("jee6_bot_meal_reply_e2e_seconds_sum") - summed == pytest.approx(0.24)

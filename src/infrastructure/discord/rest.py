@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import logging
 import socket
 
@@ -25,6 +26,11 @@ async def start_discord(bot: discord.Client, token: str) -> None:
 
     async def keep_warm():
         await bot.wait_until_ready()
+        # Startup objects (cogs, caches, discord.py state) live for the whole
+        # process. Freezing them keeps a full collection from rescanning them,
+        # which would otherwise stall the event loop for tens of milliseconds.
+        gc.collect()
+        gc.freeze()
         while not bot.is_closed():
             delay = last_request + _IDLE_SECONDS - loop.time()
             if delay > 0:

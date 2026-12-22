@@ -22,6 +22,12 @@ MEAL_REPLY_DURATION = Histogram(
     "Time from meal handler entry to the initial Discord menu reply, excluding photos.",
     buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30),
 )
+MEAL_REPLY_E2E = Histogram(
+    "jee6_bot_meal_reply_e2e_seconds",
+    "Discord-observed time from the user's meal command to the bot's reply, "
+    "taken from both message snowflakes (millisecond resolution).",
+    buckets=(0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5),
+)
 
 
 def start_metrics_server(host: str, port: int) -> None:
